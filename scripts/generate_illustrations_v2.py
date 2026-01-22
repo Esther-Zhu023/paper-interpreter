@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
 """
-配置驱动的配图生成脚本
+并发版配图生成脚本 - 使用线程池加速生成
 
-工作流：
-1. Claude分析文章内容，生成visual_config.json
-2. 脚本读取配置，批量生成《纽约客》风格配图
-3. 自动插入到markdown中
-
-优势：
-- 分析（Claude）和执行（脚本）清晰分离
-- 配置可保存、修改、重用
-- 支持单独重新生成某张图
+性能提升：
+- 原版：串行生成，12张图 = 29秒 × 12 = 348秒（约6分钟）
+- 并发版：3并发，12张图 = 29秒 × 4批 = 116秒（约2分钟）
 """
 import json
 import re
 import sys
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+import threading
 
-# 添加共享库路径
-shared_lib_path = str(Path.home() / '.claude' / 'skills' / 'shared-lib')
-sys.path.insert(0, shared_lib_path)
+# 添加当前脚本所在目录到sys.path
+current_dir = Path(__file__).parent.absolute()
+sys.path.insert(0, str(current_dir))
 
+import load_env  # 自动加载 .env
 from image_api import ImageGenerator
+
+# 全局锁保护markdown文件的读写
+markdown_lock = threading.Lock()
 
 
 def parse_h2_sections(markdown_path):
@@ -56,12 +57,14 @@ def create_visual_config_template(markdown_path, output_path="visual_config.json
         "sections": [
             {
                 "h2_title": "深度的悖论",
-                "visual_description": "两座积木塔对比，大塔摇摇欲坠，小塔稳固..."
+                "visual_description": "待Claude分析填写...",
+                "caption": ""
             },
             ...
         ]
     }
     """
+    from pathlib import Path
     markdown_path = Path(markdown_path)
     sections = parse_h2_sections(str(markdown_path))
 
@@ -70,7 +73,8 @@ def create_visual_config_template(markdown_path, output_path="visual_config.json
         "sections": [
             {
                 "h2_title": title,
-                "visual_description": "待Claude分析填写..."
+                "visual_description": "待Claude分析填写...",
+                "caption": ""
             }
             for title, _ in sections
         ]
@@ -81,59 +85,159 @@ def create_visual_config_template(markdown_path, output_path="visual_config.json
         json.dump(config, f, ensure_ascii=False, indent=2)
 
     print(f"✅ 配置模板已创建: {output_path}")
-    print(f"📝 请Claude分析文章并填写每个section的visual_description")
+    print(f"📝 请Claude分析文章并填写每个section的visual_description和caption")
     return str(output_path)
 
 
+def obsidian_safe_path(path):
+    """
+    确保路径在Obsidian中可用
+    如果路径包含空格，用<>包裹（Obsidian要求）
+    """
+    if ' ' in path:
+        return f"<{path}>"
+    return path
+
+
 def insert_image_into_markdown(markdown_path, h2_title, image_path):
-    """在H2标题后插入图片引用"""
-    with open(markdown_path, 'r', encoding='utf-8') as f:
-        lines = f.readlines()
+    """在H2标题后插入图片引用（线程安全，防重复，Obsidian兼容）"""
+    with markdown_lock:  # 🔒 保护文件读写
+        with open(markdown_path, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
 
-    # 找到H2标题
-    for i, line in enumerate(lines):
-        if re.match(rf'^##\s+{re.escape(h2_title)}\s*$', line.strip()):
-            # 检查下一行是否已有图片
-            if i + 1 < len(lines) and lines[i + 1].strip().startswith('!['):
-                print(f"   ⚠️  图片已存在，跳过插入")
-                return
+        # 找到H2标题
+        for i, line in enumerate(lines):
+            if re.match(rf'^##\s+{re.escape(h2_title)}\s*$', line.strip()):
+                # 检查下一行是否已有图片（更严格的检查）
+                if i + 1 < len(lines):
+                    next_line = lines[i + 1].strip()
+                    # 检查是否已有该图片引用
+                    if next_line.startswith('![') and image_path in next_line:
+                        return False  # 已存在相同图片
+                    # 检查是否有其他illustration图片（避免重复插入）
+                    if 'illustration_' in next_line:
+                        return False  # 已有其他配图
 
-            # 插入图片
-            image_md = f"\n![{h2_title}]({image_path})\n\n"
-            lines.insert(i + 1, image_md)
+                # 插入图片（Obsidian兼容：路径有空格时用<>包裹）
+                safe_path = obsidian_safe_path(image_path)
+                image_md = f"\n![{h2_title}]({safe_path})\n\n"
+                lines.insert(i + 1, image_md)
 
-            # 写回文件
-            with open(markdown_path, 'w', encoding='utf-8') as f:
-                f.writelines(lines)
-            return
+                # 写回文件
+                with open(markdown_path, 'w', encoding='utf-8') as f:
+                    f.writelines(lines)
+                return True  # 插入成功
 
-    print(f"   ⚠️  未找到H2标题: {h2_title}")
+        return False  # 未找到标题
 
 
-def generate_from_config(
+def generate_single_image(task):
+    """生成单张图片的任务函数"""
+    idx, section, markdown_path, abs_output_dir, output_dir, provider, jimeng_model, skip_existing = task
+
+    h2_title = section['h2_title']
+    visual_desc = section['visual_description']
+    caption = section.get('caption', '')
+
+    # 获取论文唯一标识符（markdown 文件名去扩展名，避免 Obsidian 索引冲突）
+    paper_dir = markdown_path.parent
+    paper_slug = markdown_path.stem  # 使用文件名作为唯一标识符
+
+    # 图片文件名（包含论文标识符，全局唯一）
+    image_filename = f"{paper_slug}-{idx:02d}.png"
+    image_output_path = abs_output_dir / image_filename
+
+    # 完整相对路径（从根目录开始），适用于文章移动到根目录后
+    paper_id = paper_dir.name
+    image_rel_path = f"01.inbox/papers/{paper_id}/{output_dir}/{image_filename}"
+
+    result = {
+        'idx': idx,
+        'h2_title': h2_title,
+        'success': False,
+        'message': '',
+        'image_path': image_rel_path,
+        'elapsed': 0
+    }
+
+    # 检查是否需要分析
+    if visual_desc == "待Claude分析填写..." or not visual_desc.strip():
+        result['message'] = "⚠️  跳过：未填写visual_description"
+        return result
+
+    # 跳过已存在
+    if skip_existing and image_output_path.exists():
+        result['success'] = True
+        result['message'] = "⏭️  图片已存在，跳过"
+        insert_image_into_markdown(markdown_path, h2_title, image_rel_path)
+        return result
+
+    start_time = time.time()
+
+    try:
+        # 生成图片
+        generator = ImageGenerator(provider=provider, jimeng_model=jimeng_model)
+        image_url, used_provider = generator.generate_newyorker_style(
+            visual_strategy=visual_desc,
+            caption=caption,
+            aspect_ratio='16:9',
+            max_retries=2  # 控制重试次数
+        )
+
+        # 保存图片
+        generator.save_image(image_url, str(image_output_path))
+
+        # 插入到markdown
+        inserted = insert_image_into_markdown(markdown_path, h2_title, image_rel_path)
+
+        elapsed = time.time() - start_time
+        result['success'] = True
+        result['elapsed'] = elapsed
+
+        if inserted:
+            result['message'] = f"✅ 成功 ({used_provider}, {elapsed:.1f}秒)"
+        else:
+            result['message'] = f"✅ 图片生成成功，但未插入（可能已存在）({used_provider}, {elapsed:.1f}秒)"
+
+    except Exception as e:
+        elapsed = time.time() - start_time
+        result['elapsed'] = elapsed
+        error_msg = str(e)
+        # 友好的错误信息
+        if 'timeout' in error_msg.lower():
+            result['message'] = f"❌ 超时: API响应时间过长"
+        elif '503' in error_msg or '500' in error_msg:
+            result['message'] = f"❌ API服务不可用"
+        else:
+            result['message'] = f"❌ 失败: {error_msg}"
+
+    return result
+
+
+def generate_from_config_parallel(
     markdown_path,
     config_path="visual_config.json",
-    output_dir="images/illustrations",
-    provider='auto',
-    skip_existing=True
+    output_dir="illustrations",
+    provider='jimeng',  # 默认使用jimeng（gemini当前不可用）
+    jimeng_model='jimeng-image-4.5',  # 即梦模型版本
+    skip_existing=True,
+    max_workers=3  # 并发数
 ):
     """
-    根据配置文件生成所有配图
+    并发生成所有配图
 
     Args:
-        markdown_path: markdown文件路径
-        config_path: 配置文件路径（JSON）
-        output_dir: 图片输出目录
-        provider: API选择 ('jimeng', 'gemini', 'auto')
-        skip_existing: 是否跳过已存在的图片
+        provider: API提供商（jimeng/gemini/auto）
+        jimeng_model: 即梦模型版本（jimeng-image-4.5收费, jimeng-image-4.1免费）
+        max_workers: 并发线程数（建议3-4，避免API限流）
     """
-    markdown_path = Path(markdown_path)
+    # 🔧 修复：转换为绝对路径，确保paper_id能正确提取
+    markdown_path = Path(markdown_path).resolve()
     config_path = markdown_path.parent / config_path
 
     # 1. 读取配置
     if not config_path.exists():
         print(f"❌ 配置文件不存在: {config_path}")
-        print(f"💡 请先运行: python generate_illustrations_v2.py --create-template {markdown_path}")
         return 0
 
     with open(config_path, 'r', encoding='utf-8') as f:
@@ -141,69 +245,52 @@ def generate_from_config(
 
     sections = config['sections']
     print(f"\n📋 读取配置: {len(sections)} 个章节")
+    print(f"⚡ 并发设置: {max_workers} 线程")
 
     # 2. 创建输出目录
     abs_output_dir = markdown_path.parent / output_dir
     abs_output_dir.mkdir(parents=True, exist_ok=True)
 
-    # 3. 初始化图片生成器
-    generator = ImageGenerator(provider=provider)
-
-    # 4. 批量生成
-    success_count = 0
-
+    # 3. 准备任务列表
+    tasks = []
     for idx, section in enumerate(sections, 1):
-        h2_title = section['h2_title']
-        visual_desc = section['visual_description']
-        caption = section.get('caption', '')  # 获取底部标题
+        tasks.append((idx, section, markdown_path, abs_output_dir, output_dir, provider, jimeng_model, skip_existing))
 
-        print(f"\n[{idx}/{len(sections)}] 正在为「{h2_title}」生成配图...")
-        if caption:
-            print(f"   📝 底部标题: {caption}")
+    # 4. 并发生成
+    success_count = 0
+    total_time = 0
+    results = []
 
-        # 检查是否需要分析
-        if visual_desc == "待Claude分析填写..." or not visual_desc.strip():
-            print(f"   ⚠️  跳过：未填写visual_description")
-            continue
+    print(f"\n🚀 开始并发生成...\n")
+    start_total = time.time()
 
-        # 图片路径
-        image_filename = f"illustration_{idx}.png"
-        image_output_path = abs_output_dir / image_filename
-        image_rel_path = f"{output_dir}/{image_filename}"
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        # 提交所有任务
+        future_to_task = {executor.submit(generate_single_image, task): task for task in tasks}
 
-        # 跳过已存在
-        if skip_existing and image_output_path.exists():
-            print(f"   ⏭️  图片已存在，跳过")
-            insert_image_into_markdown(markdown_path, h2_title, image_rel_path)
-            success_count += 1
-            continue
+        # 收集结果（按完成顺序）
+        for future in as_completed(future_to_task):
+            result = future.result()
+            results.append(result)
 
-        try:
-            # 生成图片（16:9横幅 + 底部标题）
-            print(f"   🎨 视觉描述: {visual_desc[:60]}...")
-            image_url, used_provider = generator.generate_newyorker_style(
-                visual_strategy=visual_desc,
-                caption=caption,  # 传递底部标题
-                aspect_ratio='16:9',  # 16:9横幅，更适合文章配图
-                max_retries=3
-            )
+            # 实时显示进度
+            print(f"[{result['idx']}/{len(tasks)}] {result['h2_title'][:20]}... {result['message']}")
 
-            # 保存图片
-            generator.save_image(image_url, str(image_output_path))
-            print(f"   ✅ 图片已保存: {image_filename} (使用 {used_provider})")
+            if result['success']:
+                success_count += 1
+                total_time += result['elapsed']
 
-            # 插入到markdown
-            insert_image_into_markdown(markdown_path, h2_title, image_rel_path)
-            print(f"   ✅ 已插入到markdown")
+    elapsed_total = time.time() - start_total
 
-            success_count += 1
+    # 5. 排序结果并总结
+    results.sort(key=lambda x: x['idx'])
 
-        except Exception as e:
-            print(f"   ❌ 生成失败: {e}")
-
-    # 5. 总结
-    print("\n" + "="*60)
+    print("\n" + "="*70)
     print(f"✨ 完成！成功生成 {success_count}/{len(sections)} 张配图")
+    print(f"⏱️  总耗时: {elapsed_total:.1f}秒")
+    if success_count > 0:
+        print(f"📊 平均每张: {total_time/success_count:.1f}秒（API时间）")
+        print(f"🚀 加速比: {total_time/elapsed_total:.1f}x（理论值:{max_workers}x）")
     print(f"\n📁 图片保存在: {output_dir}")
     print(f"📄 Markdown已更新: {markdown_path.name}")
 
@@ -215,21 +302,18 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(
-        description='配置驱动的纽约客风格配图生成器',
+        description='并发版纽约客风格配图生成器',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例用法：
-
   1. 创建配置模板：
      python generate_illustrations_v2.py --create-template article.md
 
-  2. Claude分析文章并填写visual_config.json
+  2. 批量并发生成（付费版4.5）：
+     python generate_illustrations_v2.py article.md --workers 3
 
-  3. 根据配置批量生图：
-     python generate_illustrations_v2.py article.md
-
-  4. 重新生成第3张图（修改配置后）：
-     python generate_illustrations_v2.py article.md --no-skip
+  3. 免费版配图（4.1模型）：
+     python generate_illustrations_v2.py article.md --free --workers 3
         """
     )
 
@@ -238,10 +322,14 @@ def main():
                        help='创建配置模板（无需先分析文章）')
     parser.add_argument('--config', default='visual_config.json',
                        help='配置文件路径（默认: visual_config.json）')
-    parser.add_argument('--output-dir', default='images/illustrations',
+    parser.add_argument('--output-dir', default='illustrations',
                        help='图片输出目录（默认: images/illustrations）')
-    parser.add_argument('--provider', choices=['jimeng', 'gemini', 'auto'],
-                       default='auto', help='图片生成API（默认: auto）')
+    parser.add_argument('--provider', choices=['jimeng', 'gemini', 'auto', 'vertex', 'duomi', 'yunwu'],
+                       default='jimeng', help='图片生成API（默认: jimeng）')
+    parser.add_argument('--free', action='store_true',
+                       help='使用免费模型（jimeng-image-4.1）而非付费版（4.5）')
+    parser.add_argument('--workers', type=int, default=3,
+                       help='并发线程数（默认: 3）')
     parser.add_argument('--no-skip', action='store_true',
                        help='重新生成已存在的图片')
 
@@ -257,12 +345,17 @@ def main():
         parser.print_help()
         return
 
-    generate_from_config(
+    # 根据 --free 参数选择模型
+    jimeng_model = 'jimeng-image-4.1' if args.free else 'jimeng-image-4.5'
+
+    generate_from_config_parallel(
         markdown_path=args.markdown,
         config_path=args.config,
         output_dir=args.output_dir,
         provider=args.provider,
-        skip_existing=not args.no_skip
+        jimeng_model=jimeng_model,
+        skip_existing=not args.no_skip,
+        max_workers=args.workers
     )
 
 

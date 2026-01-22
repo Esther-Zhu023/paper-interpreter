@@ -227,7 +227,7 @@ def create_metadata_json(pdf_path, url=None, user_hint=None):
     return paper_id, metadata
 
 
-def organize_paper_directory(pdf_path, output_base="papers", url=None, user_hint=None):
+def organize_paper_directory(pdf_path, output_base="01.inbox/papers", url=None, user_hint=None):
     """
     组织论文目录结构
 
@@ -272,14 +272,15 @@ def main():
     import sys
 
     if len(sys.argv) < 2:
-        print("用法: python extract_pdf_metadata.py <PDF文件> [URL] [用户标识]")
-        print("示例: python extract_pdf_metadata.py paper.pdf https://arxiv.org/pdf/1910.10683 T5")
-        print("      python extract_pdf_metadata.py bert.pdf \"\" BERT")
+        print("用法: python extract_pdf_metadata.py <PDF文件> <输出目录> [URL] [用户标识]")
+        print("示例: python extract_pdf_metadata.py paper.pdf papers https://arxiv.org/pdf/1910.10683")
+        print("      python extract_pdf_metadata.py bert.pdf papers \"\" BERT")
         sys.exit(1)
 
     pdf_path = sys.argv[1]
-    url = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None
-    user_hint = sys.argv[3] if len(sys.argv) > 3 else None
+    output_base = sys.argv[2] if len(sys.argv) > 2 else "01.inbox/papers"
+    url = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
+    user_hint = sys.argv[4] if len(sys.argv) > 4 else None
 
     if not os.path.exists(pdf_path):
         print(f"错误：文件不存在: {pdf_path}")
@@ -288,13 +289,13 @@ def main():
     # 组织目录
     paper_dir, paper_id, metadata = organize_paper_directory(
         pdf_path,
-        output_base="papers",
+        output_base=output_base,
         url=url,
         user_hint=user_hint
     )
 
     print(f"\n📁 目录结构：")
-    print(f"papers/")
+    print(f"{output_base}/")
     print(f"└── {paper_id}/")
     print(f"    ├── {paper_id}.pdf")
     print(f"    ├── metadata.json")
