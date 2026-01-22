@@ -1,4 +1,4 @@
-# 乔木论文解读 Skill
+# 论文解读 Skill
 
 学术论文自动转化为乔木风格通俗易懂解读文章的Claude Code skill。
 
